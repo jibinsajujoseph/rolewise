@@ -1,15 +1,37 @@
 import { useState, useRef, useEffect } from 'react';
-import { UploadCloud, FileText, CheckCircle2, Copy, AlertCircle, Loader2, ArrowRight, Check, Download, FileDown, X } from 'lucide-react';
+import { UploadCloud, FileText, CheckCircle2, Copy, AlertCircle, Loader2, ArrowRight, Check, FileDown, X } from 'lucide-react';
 import './index.css';
 
 const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000';
+// Free-tier hosts can take ~60s to wake. Some hold the request open, others return 502/503
+// until the app is up, so retry with backoff for about a minute before showing an error.
+const CONFIG_RETRY_DELAYS_MS = [2000, 4000, 8000, 15000, 30000];
+const CONFIG_REQUEST_TIMEOUT_MS = 75000;
+const SLOW_CONNECT_HINT_MS = 3000;
+
+// Reads a JSON body without throwing on HTML error pages (e.g. a host's 502 while the server wakes up).
+const readJson = async (res) => {
+  try {
+    return await res.json();
+  } catch {
+    return { error: `The server returned an unexpected response (HTTP ${res.status}). Please try again.` };
+  }
+};
 
 function App() {
   const [step, setStep] = useState(1);
   const [apiKey, setApiKey] = useState('');
-  const [requiresApiKey, setRequiresApiKey] = useState(true);
   const [accessCode, setAccessCode] = useState('');
-  const [requiresAccessCode, setRequiresAccessCode] = useState(false);
+  // Server config is unknown until /api/config answers. Until then, render neither the
+  // BYOK nor the access-code inputs, so server-mode deployments never flash the key prompt.
+  const [config, setConfig] = useState({ status: 'loading', requiresApiKey: false, requiresAccessCode: false });
+  const [isSlowConnect, setIsSlowConnect] = useState(false);
+  const [configAttempt, setConfigAttempt] = useState(0);
+  const configReady = config.status === 'ready';
+  const requiresApiKey = configReady && config.requiresApiKey;
+  const requiresAccessCode = configReady && config.requiresAccessCode;
+  const [loadingStage, setLoadingStage] = useState('');
+  const [buildError, setBuildError] = useState('');
   const [resumeFile, setResumeFile] = useState(null);
   const [jdText, setJdText] = useState('');
   const [isDragging, setIsDragging] = useState(false);
@@ -32,7 +54,7 @@ function App() {
   const [expandedKeyword, setExpandedKeyword] = useState(null);
   const [activeModal, setActiveModal] = useState(null);
   const [rateLimitInfo, setRateLimitInfo] = useState(null);
-  const [acceptedSuggestions, setAcceptedSuggestions] = useState({ summary: null, keywords: {}, bullets: {} });
+  const [acceptedSuggestions, setAcceptedSuggestions] = useState({ summary: null, bullets: {} });
   const [isBuildingResume, setIsBuildingResume] = useState(false);
   const fileInputRef = useRef(null);
   const coverLetterRef = useRef(null);
@@ -45,22 +67,66 @@ function App() {
   }, [coverLetterVariants, coverLetterVariant]);
 
   useEffect(() => {
-    fetch(`${API_URL}/api/config`)
-      .then(res => res.json())
-      .then(data => {
-        setRequiresApiKey(data.requires_api_key);
-        setRequiresAccessCode(data.requires_access_code);
-      })
-      .catch(err => {
-        console.error("Failed to fetch config:", err);
-      });
-  }, []);
+    let cancelled = false;
+    let retryTimer;
+    setConfig(prev => ({ ...prev, status: 'loading' }));
+    setIsSlowConnect(false);
+    const slowTimer = setTimeout(() => !cancelled && setIsSlowConnect(true), SLOW_CONNECT_HINT_MS);
 
-  const canOptimize = (!requiresApiKey || apiKey.trim()) && (!requiresAccessCode || accessCode.trim()) && resumeFile && jdText.trim() && !isLoading;
+    const load = async (attempt) => {
+      try {
+        const res = await fetch(`${API_URL}/api/config`, { signal: AbortSignal.timeout(CONFIG_REQUEST_TIMEOUT_MS) });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        if (cancelled) return;
+        clearTimeout(slowTimer);
+        setConfig({
+          status: 'ready',
+          requiresApiKey: Boolean(data.requires_api_key),
+          requiresAccessCode: Boolean(data.requires_access_code),
+        });
+        if (data.limit != null && data.remaining_calls != null) {
+          setRateLimitInfo({ limit: data.limit, remaining: data.remaining_calls, window: data.window || 'hour' });
+        }
+      } catch (err) {
+        if (cancelled) return;
+        if (attempt < CONFIG_RETRY_DELAYS_MS.length) {
+          retryTimer = setTimeout(() => load(attempt + 1), CONFIG_RETRY_DELAYS_MS[attempt]);
+        } else {
+          console.error('Failed to fetch config:', err);
+          clearTimeout(slowTimer);
+          setConfig(prev => ({ ...prev, status: 'error' }));
+        }
+      }
+    };
+    load(0);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(slowTimer);
+      clearTimeout(retryTimer);
+    };
+  }, [configAttempt]);
+
+  const authHeaders = () => {
+    const headers = {};
+    if (requiresApiKey) headers['X-Gemini-Api-Key'] = apiKey.trim();
+    if (requiresAccessCode) headers['X-Access-Code'] = accessCode.trim();
+    return headers;
+  };
+
+  const credentialsReady = configReady && (!requiresApiKey || apiKey.trim()) && (!requiresAccessCode || accessCode.trim());
+  const canOptimize = credentialsReady && resumeFile && jdText.trim() && !isLoading;
+  const updateRateLimit = (data) => {
+    if (data && data.remaining_calls != null && data.limit != null) {
+      setRateLimitInfo(prev => ({ limit: data.limit, remaining: data.remaining_calls, window: prev?.window || 'hour' }));
+    }
+  };
 
   const processFile = (file) => {
     if (file) {
-      if (file.name.endsWith('.pdf') || file.name.endsWith('.docx')) {
+      const name = file.name.toLowerCase();
+      if (name.endsWith('.pdf') || name.endsWith('.docx')) {
         setResumeFile(file);
         setExtractedResume(null);
         setError('');
@@ -99,32 +165,22 @@ function App() {
     setError('');
     
     try {
-      const headers = {};
-      if (requiresApiKey) {
-        headers['X-Gemini-Api-Key'] = apiKey;
-      }
-      if (requiresAccessCode) {
-        headers['X-Access-Code'] = accessCode;
-      }
-
-      let extractRes = null;
+      const headers = authHeaders();
       let currentExtractedResume = extractedResume;
 
       if (!currentExtractedResume) {
+        setLoadingStage('Reading your resume…');
         const formData = new FormData();
         formData.append('resume_file', resumeFile);
 
-        extractRes = await fetch(`${API_URL}/api/extract`, {
+        const extractRes = await fetch(`${API_URL}/api/extract`, {
           method: 'POST',
           headers,
           body: formData,
         });
         
-        const extractData = await extractRes.json();
-
-        if (extractData && extractData.remaining_calls !== undefined && extractData.remaining_calls !== null) {
-          setRateLimitInfo({ limit: extractData.limit ?? 10, remaining: extractData.remaining_calls });
-        }
+        const extractData = await readJson(extractRes);
+        updateRateLimit(extractData);
         
         if (!extractRes.ok) {
           throw new Error(extractData.error || 'Failed to extract resume content');
@@ -134,6 +190,7 @@ function App() {
         setExtractedResume(currentExtractedResume);
       }
       
+      setLoadingStage('Tailoring suggestions to the role…');
       const suggestRes = await fetch(`${API_URL}/api/suggest`, {
         method: 'POST',
         headers: {
@@ -146,17 +203,7 @@ function App() {
         })
       });
       
-      const suggestData = await suggestRes.json();
-      
-      const updateRateLimit = (data) => {
-        if (data && data.remaining_calls !== undefined && data.remaining_calls !== null) {
-          setRateLimitInfo({ limit: data.limit ?? 10, remaining: data.remaining_calls });
-        }
-      };
-
-      if (currentExtractedResume && currentExtractedResume.remaining_calls !== undefined) {
-        updateRateLimit(currentExtractedResume);
-      }
+      const suggestData = await readJson(suggestRes);
       updateRateLimit(suggestData);
       
       if (!suggestRes.ok) {
@@ -175,6 +222,7 @@ function App() {
       setError(err.message);
     } finally {
       setIsLoading(false);
+      setLoadingStage('');
     }
   };
 
@@ -185,7 +233,7 @@ function App() {
       const newState = { ...prev };
       if (type === 'summary') {
         newState.summary = prev.summary === value ? null : value;
-      } else if (type === 'keywords' || type === 'bullets') {
+      } else if (type === 'bullets') {
         newState[type] = { ...prev[type] };
         newState[type][id] = prev[type][id] === value ? null : value;
       }
@@ -195,6 +243,7 @@ function App() {
 
   const handleBuildResume = async () => {
     setIsBuildingResume(true);
+    setBuildError('');
     try {
       const acceptedBullets = {};
       Object.entries(acceptedSuggestions.bullets).forEach(([original, isAccepted]) => {
@@ -206,7 +255,7 @@ function App() {
       
       const response = await fetch(`${API_URL}/api/build-resume`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { ...authHeaders(), 'Content-Type': 'application/json' },
         body: JSON.stringify({
           resume: extractedResume,
           accepted_summary: acceptedSuggestions.summary === true ? summarySuggestion.suggested : null,
@@ -214,7 +263,10 @@ function App() {
         })
       });
       
-      if (!response.ok) throw new Error('Failed to build resume');
+      if (!response.ok) {
+        const data = await readJson(response);
+        throw new Error(data.error || 'Failed to build resume');
+      }
       
       const blob = await response.blob();
       const url = window.URL.createObjectURL(blob);
@@ -227,7 +279,7 @@ function App() {
       a.remove();
     } catch (err) {
       console.error(err);
-      alert('Error building resume: ' + err.message);
+      setBuildError(err.message);
     } finally {
       setIsBuildingResume(false);
     }
@@ -245,13 +297,7 @@ function App() {
     setIsGeneratingCoverLetter(true);
     setCoverLetterError('');
     try {
-      const headers = { 'Content-Type': 'application/json' };
-      if (requiresApiKey) {
-        headers['X-Gemini-Api-Key'] = apiKey;
-      }
-      if (requiresAccessCode) {
-        headers['X-Access-Code'] = accessCode;
-      }
+      const headers = { ...authHeaders(), 'Content-Type': 'application/json' };
       const response = await fetch(`${API_URL}/api/cover-letter`, {
         method: 'POST',
         headers,
@@ -260,7 +306,7 @@ function App() {
           jd_text: jdText
         })
       });
-      const data = await response.json();
+      const data = await readJson(response);
       if (!response.ok) throw new Error(data.error || 'Failed to generate cover letter');
       setCoverLetterVariants({
         detailed: data.cover_letter_detailed,
@@ -289,8 +335,9 @@ function App() {
     setStructureSuggestions([]);
     setCoverLetterVariants(null);
     setCoverLetterError('');
+    setBuildError('');
     setExpandedKeyword(null);
-    setAcceptedSuggestions({ summary: null, keywords: {}, bullets: {} });
+    setAcceptedSuggestions({ summary: null, bullets: {} });
   };
 
   const tryAnotherJD = () => {
@@ -303,9 +350,21 @@ function App() {
     setStructureSuggestions([]);
     setCoverLetterVariants(null);
     setCoverLetterError('');
+    setBuildError('');
     setExpandedKeyword(null);
-    setAcceptedSuggestions({ summary: null, keywords: {}, bullets: {} });
+    setAcceptedSuggestions({ summary: null, bullets: {} });
   };
+
+  const quotaText = rateLimitInfo
+    ? `${rateLimitInfo.remaining} of ${rateLimitInfo.limit} analyses left this ${rateLimitInfo.window || 'hour'}`
+    : null;
+
+  const renderLoadingLabel = () => (
+    <>
+      <Loader2 size={18} className="animate-spin" />
+      {loadingStage || 'Analyzing…'}
+    </>
+  );
 
   return (
     <div className="app-container">
@@ -333,6 +392,27 @@ function App() {
               </p>
             </div>
 
+            {config.status === 'loading' && (
+              <div className="card mb-6 max-w-3xl mx-auto flex items-center gap-2" role="status" aria-live="polite" style={{ color: 'var(--secondary)', fontSize: '14px' }}>
+                <Loader2 size={16} className="animate-spin" style={{ flexShrink: 0 }} />
+                {isSlowConnect
+                  ? 'Waking up the server — the first load can take up to a minute.'
+                  : 'Connecting to server…'}
+              </div>
+            )}
+
+            {config.status === 'error' && (
+              <div className="card mb-6 max-w-3xl mx-auto flex justify-between items-center flex-wrap gap-4" role="alert" style={{ backgroundColor: '#fff1f2', borderColor: '#fecdd3' }}>
+                <div className="flex items-center gap-2" style={{ color: '#be123c', fontSize: '14px' }}>
+                  <AlertCircle size={18} style={{ flexShrink: 0 }} />
+                  Couldn't reach the Rolewise server. Check your connection and try again.
+                </div>
+                <button className="btn btn-secondary" onClick={() => setConfigAttempt(n => n + 1)} style={{ padding: '6px 12px' }}>
+                  Retry
+                </button>
+              </div>
+            )}
+
             {(requiresApiKey || requiresAccessCode) && (
               <div className="card mb-6 max-w-3xl mx-auto">
                 <label className="label">Configuration</label>
@@ -346,7 +426,7 @@ function App() {
                       onChange={(e) => setApiKey(e.target.value)}
                     />
                     <p style={{ fontSize: '12px', color: 'var(--secondary)', marginTop: '8px' }}>
-                      Your key is never stored and only used for this session. Alternatively, configure GEMINI_API_KEY on the server.
+                      Your key is never stored and only used for this session.
                     </p>
                   </div>
                 )}
@@ -432,9 +512,9 @@ function App() {
               <div>
                 <p style={{ fontWeight: 600, color: 'var(--primary)' }}>Ready for Analysis</p>
                 <p style={{ fontSize: '14px', color: 'var(--secondary)' }}>Upload both a resume and job description to proceed.</p>
-                {rateLimitInfo && (
+                {quotaText && (
                   <p style={{ fontSize: '12px', color: 'var(--tertiary)', marginTop: '4px' }}>
-                    {rateLimitInfo.remaining} of {rateLimitInfo.limit} analyses left this hour
+                    {quotaText}
                   </p>
                 )}
               </div>
@@ -444,10 +524,10 @@ function App() {
                 disabled={!canOptimize}
                 onClick={handleOptimize}
               >
-                {isLoading ? (
+                {isLoading ? renderLoadingLabel() : config.status === 'loading' ? (
                   <>
                     <Loader2 size={18} className="animate-spin" />
-                    Analyzing...
+                    Connecting…
                   </>
                 ) : (
                   <>
@@ -477,6 +557,13 @@ function App() {
                 </button>
               </div>
             </div>
+
+            {buildError && (
+              <div className="error-text justify-center max-w-4xl mx-auto" role="alert" style={{ marginBottom: '16px' }}>
+                <AlertCircle size={18} />
+                Couldn't build your resume: {buildError}
+              </div>
+            )}
 
             <div className="suggestions-layout flex flex-col gap-6 max-w-4xl mx-auto w-full">
                
@@ -568,22 +655,6 @@ function App() {
                               </span>
                             </div>
                             <div className="flex gap-2">
-                              <button 
-                                className="btn btn-secondary" 
-                                onClick={() => handleToggleAccept('keywords', expandedKeyword, true)} 
-                                style={{ padding: '4px 8px', fontSize: '12px', backgroundColor: acceptedSuggestions.keywords[expandedKeyword] === true ? '#f0fdf4' : '', borderColor: acceptedSuggestions.keywords[expandedKeyword] === true ? '#16a34a' : '', color: acceptedSuggestions.keywords[expandedKeyword] === true ? '#16a34a' : '' }}
-                                title="Accept"
-                              >
-                                <Check size={12} />
-                              </button>
-                              <button 
-                                className="btn btn-secondary" 
-                                onClick={() => handleToggleAccept('keywords', expandedKeyword, false)} 
-                                style={{ padding: '4px 8px', fontSize: '12px', backgroundColor: acceptedSuggestions.keywords[expandedKeyword] === false ? '#fef2f2' : '', borderColor: acceptedSuggestions.keywords[expandedKeyword] === false ? '#dc2626' : '', color: acceptedSuggestions.keywords[expandedKeyword] === false ? '#dc2626' : '' }}
-                                title="Reject"
-                              >
-                                <X size={12} />
-                              </button>
                               <button className="btn btn-secondary" onClick={() => handleCopyItem(keywordSuggestions[expandedKeyword].suggestion, `kw-${expandedKeyword}`)} style={{ padding: '4px 8px', fontSize: '12px' }} title="Copy">
                                 {copiedItems[`kw-${expandedKeyword}`] ? <CheckCircle2 size={12} /> : <Copy size={12} />}
                               </button>
@@ -785,19 +856,19 @@ function App() {
               <div>
                 <p style={{ fontWeight: 600, color: 'var(--primary)' }}>Ready for Analysis</p>
                 <p style={{ fontSize: '14px', color: 'var(--secondary)' }}>Generate new suggestions instantly without re-uploading.</p>
+                {quotaText && (
+                  <p style={{ fontSize: '12px', color: 'var(--tertiary)', marginTop: '4px' }}>
+                    {quotaText}
+                  </p>
+                )}
               </div>
               <button 
                 className="btn btn-primary"
                 style={{ padding: '12px 24px' }}
-                disabled={!((!requiresApiKey || apiKey.trim()) && (!requiresAccessCode || accessCode.trim()) && jdText.trim() && !isLoading)}
+                disabled={!(credentialsReady && jdText.trim() && !isLoading)}
                 onClick={handleOptimize}
               >
-                {isLoading ? (
-                  <>
-                    <Loader2 size={18} className="animate-spin" />
-                    Analyzing...
-                  </>
-                ) : (
+                {isLoading ? renderLoadingLabel() : (
                   <>
                     Generate Insights <ArrowRight size={18} />
                   </>
@@ -824,7 +895,7 @@ function App() {
                     <ul style={{ paddingLeft: '24px', listStyleType: 'disc' }}>
                       <li>Your resume file (PDF or DOCX)</li>
                       <li>The Job Description text you provide</li>
-                      <li>Your Gemini API key (sent securely as an HTTP header)</li>
+                      {requiresApiKey && <li>Your Gemini API key (sent securely as an HTTP header)</li>}
                     </ul>
                   </div>
 
@@ -832,7 +903,8 @@ function App() {
                     <h3 style={{ fontSize: '16px', marginBottom: '8px' }}>How it is processed:</h3>
                     <ul style={{ paddingLeft: '24px', listStyleType: 'disc' }}>
                       <li><strong>No Storage:</strong> Resumes and Job Descriptions are processed in-memory and are <strong>not persisted or saved</strong> on our servers.</li>
-                      <li><strong>API Key Security:</strong> Your Gemini API key is only forwarded to the Gemini API during your request. It is <strong>never logged, cached, or saved</strong> by Rolewise AI.</li>
+                      <li><strong>AI Processing:</strong> To generate suggestions, the text of your resume and the job description is sent to Google's Gemini API, where it is handled under Google's API terms.</li>
+                      {requiresApiKey && <li><strong>API Key Security:</strong> Your Gemini API key is only forwarded to the Gemini API during your request. It is <strong>never logged, cached, or saved</strong> by Rolewise AI.</li>}
                     </ul>
                   </div>
                   

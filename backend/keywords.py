@@ -68,3 +68,18 @@ def compute_missing_keywords(jd_required_keywords: list[dict], original_resume_t
             missing.append(kw)
             
     return missing
+
+
+def flatten_resume_text(value) -> str:
+    """
+    Flattens a structured resume (dict/list/str) into plain text containing only
+    the values, never the JSON key names. Matching keywords against json.dumps()
+    output would falsely mark terms like "Skills" or "Location" as present.
+    """
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict):
+        return "\n".join(filter(None, (flatten_resume_text(v) for v in value.values())))
+    if isinstance(value, (list, tuple)):
+        return "\n".join(filter(None, (flatten_resume_text(v) for v in value)))
+    return ""
