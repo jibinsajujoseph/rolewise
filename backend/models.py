@@ -1,5 +1,13 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, model_validator
 from typing import List, Optional, Literal
+
+# Input caps. In server mode the operator pays for every token, so client-supplied
+# text must be bounded. 20k chars covers even very long job descriptions.
+MAX_JD_CHARS = 20_000
+MAX_RESUME_JSON_BYTES = 50_000
+
+# Response-only metadata on ResumeContent; never send these to the LLM.
+QUOTA_FIELDS = {"remaining_calls", "limit"}
 
 class Contact(BaseModel):
     name: str
@@ -31,7 +39,8 @@ class SkillCategory(BaseModel):
     category: str
     items: List[str]
 
-class ResumeContent(BaseModel):
+class ResumeData(BaseModel):
+    """The resume itself. This is the schema the extraction LLM fills in."""
     contact: Contact
     summary: Optional[str] = None
     skills: List[SkillCategory]
@@ -39,6 +48,9 @@ class ResumeContent(BaseModel):
     education: List[Education]
     projects: List[Project]
     certifications: List[str]
+
+class ResumeContent(ResumeData):
+    """ResumeData plus quota metadata, as returned by /api/extract and echoed back by the client."""
     remaining_calls: Optional[int] = None
     limit: Optional[int] = None
 
@@ -90,13 +102,21 @@ class OptimizeResponse(BaseModel):
     remaining_calls: Optional[int] = None
     limit: Optional[int] = None
 
-class SuggestRequest(BaseModel):
+class _ResumeAndJDRequest(BaseModel):
     resume: ResumeContent
-    jd_text: str
+    jd_text: str = Field(min_length=1, max_length=MAX_JD_CHARS)
 
-class CoverLetterRequest(BaseModel):
-    resume: ResumeContent
-    jd_text: str
+    @model_validator(mode="after")
+    def _check_resume_size(self):
+        if len(self.resume.model_dump_json(exclude=QUOTA_FIELDS)) > MAX_RESUME_JSON_BYTES:
+            raise ValueError("Resume content is too large to process.")
+        return self
+
+class SuggestRequest(_ResumeAndJDRequest):
+    pass
+
+class CoverLetterRequest(_ResumeAndJDRequest):
+    pass
 
 class CoverLetterResponse(BaseModel):
     cover_letter_concise: str

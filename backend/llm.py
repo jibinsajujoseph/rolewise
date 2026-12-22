@@ -1,7 +1,10 @@
 import json
 import asyncio
+import logging
+import os
 from google import genai
 from google.genai import errors as genai_errors
+from google.genai import types as genai_types
 from pydantic import BaseModel
 from typing import Type, Dict, Any, List, Optional
 
@@ -74,23 +77,47 @@ Target job description:
 
 Write the cover letter."""
 
-MODEL_NAME = "gemini-3.5-flash-lite"
+logger = logging.getLogger(__name__)
+
+# Fast/cheap model for extraction and fact-checking; stronger model for user-facing prose.
+MODEL_FAST = os.getenv("GEMINI_MODEL_FAST", "gemini-3.5-flash-lite")
+MODEL_SMART = os.getenv("GEMINI_MODEL_SMART", "gemini-3.5-flash")
+LLM_TIMEOUT_MS = 60_000
+RETRY_DELAYS_S = [1, 2, 4]
+
+
+class LLMError(Exception):
+    """An LLM failure with a message that is safe to show to end users."""
+
+    def __init__(self, message: str, status_code: int = 502):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def _to_user_error(e: genai_errors.APIError) -> LLMError:
+    message = (getattr(e, "message", None) or str(e)).lower()
+    if e.code == 429:
+        return LLMError("Gemini rate limit hit — wait a moment and try again.", 429)
+    if e.code in (400, 401, 403) and ("api key" in message or "api_key" in message or e.code in (401, 403)):
+        return LLMError("Your Gemini API key was rejected. Check that it is valid and has access to Gemini.", 401)
+    return LLMError("The AI service failed to respond — please try again.")
+
 
 async def call_llm(
     api_key: str,
     system_prompt: str,
     user_prompt: str,
     response_schema: Type[BaseModel],
-    model: str = MODEL_NAME,
+    model: str = MODEL_FAST,
 ) -> Dict[str, Any]:
     """
-    Adapter function to call an LLM (currently Gemini only) with retries.
+    Adapter function to call an LLM (currently Gemini only) with retries on
+    rate limits (429) and transient server errors (5xx / overloaded).
+    Raises LLMError with a user-safe message; the raw error is only logged.
     """
-    client = genai.Client(api_key=api_key)
+    client = genai.Client(api_key=api_key, http_options=genai_types.HttpOptions(timeout=LLM_TIMEOUT_MS))
 
-    retries = [1, 2, 4]
-
-    for i in range(len(retries) + 1):
+    for attempt in range(len(RETRY_DELAYS_S) + 1):
         try:
             response = await client.aio.models.generate_content(
                 model=model,
@@ -104,15 +131,20 @@ async def call_llm(
             )
             # The response text should be valid JSON as requested by response_schema
             return json.loads(response.text)
-        except genai_errors.ClientError as e:
-            if e.code == 429 and i < len(retries):
-                await asyncio.sleep(retries[i])
-            elif e.code == 429:
-                raise Exception("Gemini rate limit hit — wait a moment and try again.")
-            else:
-                raise Exception(f"Failed to call LLM: {str(e)}")
+        except genai_errors.APIError as e:
+            retryable = e.code == 429 or isinstance(e, genai_errors.ServerError)
+            if retryable and attempt < len(RETRY_DELAYS_S):
+                logger.info("Gemini %s on %s, retrying in %ss", e.code, model, RETRY_DELAYS_S[attempt])
+                await asyncio.sleep(RETRY_DELAYS_S[attempt])
+                continue
+            logger.warning("Gemini call failed (model=%s, code=%s): %s", model, e.code, e)
+            raise _to_user_error(e) from e
+        except (json.JSONDecodeError, TypeError) as e:
+            logger.warning("Gemini returned unparseable output (model=%s): %s", model, e)
+            raise LLMError("The AI service returned an unexpected response — please try again.") from e
         except Exception as e:
-            raise Exception(f"Failed to call LLM: {str(e)}")
+            logger.exception("Unexpected error calling Gemini (model=%s)", model)
+            raise LLMError("The AI service failed to respond — please try again.") from e
 
 GROUNDING_SYSTEM_PROMPT = """You are a strict fact-checker. You are given a source resume JSON and a list of suggested bullet/summary rewrites.
 Your task is to flag any suggested text that contains a claim, tool, qualifier, or detail not directly traceable to the source resume.
@@ -166,10 +198,10 @@ async def validate_grounding(
             system_prompt=GROUNDING_SYSTEM_PROMPT,
             user_prompt=user_prompt,
             response_schema=GroundingValidationResponse,
-            model="gemini-3.5-flash-lite"
+            model=MODEL_FAST
         )
     except Exception as e:
-        print(f"Grounding validation failed: {e}")
+        logger.warning("Grounding validation failed, returning unchecked suggestions: %s", e)
         return suggestions
 
     if validation_result_dict.get("summary_flag_reason") and summary_sugg:

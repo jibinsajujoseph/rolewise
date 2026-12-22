@@ -322,4 +322,9 @@ h3 {
 .right-2 { right: var(--spacing-sm); }
 .opacity-0 { opacity: 0; }
 .group:hover .group-hover\:opacity-100 { opacity: 1; }
+.group:focus-within .group-hover\:opacity-100 { opacity: 1; } /* keyboard users */
+@media (hover: none) {
+  /* Touch devices can't hover: keep hover-revealed actions visible. */
+  .group .group-hover\:opacity-100 { opacity: 1; }
+}
 .transition-opacity { transition: opacity 0.2s ease; }

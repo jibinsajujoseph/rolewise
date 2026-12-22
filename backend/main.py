@@ -1,35 +1,41 @@
 from fastapi import FastAPI, UploadFile, File, Form, Header, HTTPException, Response, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
-from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi import Limiter
 from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
 import json
+import logging
 import os
-import time
-from collections import defaultdict
 from dotenv import load_dotenv
 
 from models import (
-    ResumeContent, SuggestionsResponse, OptimizeResponse, ErrorResponse,
+    ResumeContent, ResumeData, SuggestionsResponse, OptimizeResponse, ErrorResponse,
     CoverLetterRequest, CoverLetterResponse, SuggestRequest, SuggestResponse,
-    BuildResumeRequest
+    BuildResumeRequest, MAX_JD_CHARS, QUOTA_FIELDS
 )
 
 load_dotenv(override=True)
 from parsing import parse_resume_file
 from docx_generator import generate_resume_docx
 from llm import (
-    call_llm, 
+    call_llm,
     validate_grounding,
-    EXTRACTION_SYSTEM_PROMPT, 
-    EXTRACTION_USER_PROMPT_TEMPLATE, 
-    SUGGESTIONS_SYSTEM_PROMPT, 
+    LLMError,
+    MODEL_SMART,
+    EXTRACTION_SYSTEM_PROMPT,
+    EXTRACTION_USER_PROMPT_TEMPLATE,
+    SUGGESTIONS_SYSTEM_PROMPT,
     SUGGESTIONS_USER_PROMPT_TEMPLATE,
     COVER_LETTER_SYSTEM_PROMPT,
     COVER_LETTER_USER_PROMPT_TEMPLATE
 )
-from keywords import compute_missing_keywords
+from keywords import compute_missing_keywords, flatten_resume_text
+from quota import AnalysisQuota
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("rolewise")
 
 app = FastAPI()
 
@@ -40,13 +46,21 @@ cors_origins = [origin.strip() for origin in cors_origins_str.split(",") if orig
 app.add_middleware(
     CORSMiddleware,
     allow_origins=cors_origins,
-    allow_credentials=True,
+    allow_credentials=False,  # auth travels in headers, never cookies
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# Note: If deployed behind a reverse proxy (e.g. nginx), get_remote_address 
-# might return the proxy's IP. The limiter needs the real client IP from 
+KEY_SOURCE = os.getenv("KEY_SOURCE", "byok").strip().lower()
+SERVER_KEY_MODE = KEY_SOURCE == "server"
+if SERVER_KEY_MODE and not os.getenv("GEMINI_API_KEY"):
+    logger.warning("KEY_SOURCE=server but GEMINI_API_KEY is not set; every LLM request will fail.")
+
+RATE_LIMIT = os.getenv("RATE_LIMIT", "10/hour")
+
+
+# Note: If deployed behind a reverse proxy (e.g. nginx), get_remote_address
+# might return the proxy's IP. The limiter needs the real client IP from
 # X-Forwarded-For instead of the proxy's IP.
 def get_client_ip(request: Request) -> str:
     if os.getenv("TRUST_PROXY", "false").lower() == "true":
@@ -55,92 +69,151 @@ def get_client_ip(request: Request) -> str:
             return forwarded_for.split(",")[0].strip()
     return get_remote_address(request)
 
-# Rate limit tracking
-analysis_calls = defaultdict(list)
-def parse_rate_limit(limit_str):
-    if not limit_str: return 10
-    return int(limit_str.split('/')[0])
 
-MAX_ANALYSES_PER_HOUR = parse_rate_limit(os.getenv("RATE_LIMIT", "10/hour"))
+# User-facing quota: one unit per successful analysis (/suggest or /optimize).
+quota = AnalysisQuota(RATE_LIMIT)
 
-def get_remaining_analyses(client_ip: str) -> int:
-    current_time = time.time()
-    one_hour_ago = current_time - 3600
-    analysis_calls[client_ip] = [ts for ts in analysis_calls[client_ip] if ts > one_hour_ago]
-    return max(0, MAX_ANALYSES_PER_HOUR - len(analysis_calls[client_ip]))
-
-def record_analysis(client_ip: str):
-    analysis_calls[client_ip].append(time.time())
-
+# Hidden abuse protection for the other LLM endpoints (/extract, /cover-letter).
 limiter = Limiter(key_func=get_client_ip)
 app.state.limiter = limiter
 
+
+def _error(status_code: int, message: str, request: Request | None = None) -> JSONResponse:
+    content = {"error": message}
+    if request is not None:
+        content["remaining_calls"] = quota.remaining(get_client_ip(request))
+        content["limit"] = quota.limit
+    return JSONResponse(status_code=status_code, content=content)
+
+
+def _llm_error_response(e: Exception) -> JSONResponse:
+    if isinstance(e, LLMError):
+        return _error(e.status_code, str(e))
+    logger.exception("Unexpected error while processing request")
+    return _error(500, "Something went wrong while processing your request — please try again.")
+
+
 @app.exception_handler(RateLimitExceeded)
 async def custom_rate_limit_exceeded_handler(request: Request, exc: RateLimitExceeded):
-    return JSONResponse(
-        status_code=429,
-        content={"error": "You've hit the demo's request limit — try again later.", "remaining_calls": 0, "limit": MAX_ANALYSES_PER_HOUR}
-    )
+    return _error(429, "You've hit the demo's request limit — try again later.", request)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError):
+    errors = exc.errors()
+    first = errors[0] if errors else {}
+    field = ".".join(str(p) for p in first.get("loc", []) if p not in ("body", "query", "header"))
+    if first.get("type") == "string_too_long" and field.endswith("jd_text"):
+        message = f"Job description is too long (max {MAX_JD_CHARS:,} characters)."
+    else:
+        message = first.get("msg", "Invalid request.").removeprefix("Value error, ")
+        if field:
+            message = f"{field}: {message}"
+    return _error(422, message)
+
+
+def require_access_code(x_access_code: str | None) -> None:
+    access_code = os.getenv("ACCESS_CODE")
+    if access_code and x_access_code != access_code:
+        raise HTTPException(status_code=401, detail="Invalid or missing access code.")
+
+
+def resolve_api_key(x_gemini_api_key: str | None) -> str:
+    """Returns the Gemini key to use, strictly following KEY_SOURCE."""
+    if SERVER_KEY_MODE:
+        api_key = os.getenv("GEMINI_API_KEY")
+        if not api_key:
+            raise HTTPException(status_code=500, detail="Server is not configured with an API key.")
+        return api_key
+    if not x_gemini_api_key or not x_gemini_api_key.strip():
+        raise HTTPException(status_code=400, detail="Missing Gemini API key. Please enter it in the configuration panel.")
+    return x_gemini_api_key.strip()
+
+
+def authorize(x_access_code: str | None, x_gemini_api_key: str | None) -> str:
+    require_access_code(x_access_code)
+    return resolve_api_key(x_gemini_api_key)
+
+
+def _resume_for_prompt(resume: ResumeContent | dict) -> dict:
+    """Resume content as sent to the LLM: never includes response-only quota metadata."""
+    if isinstance(resume, ResumeContent):
+        return resume.model_dump(exclude=QUOTA_FIELDS)
+    return {k: v for k, v in resume.items() if k not in QUOTA_FIELDS}
+
+
+@app.get("/api/health")
+async def health():
+    return {"status": "ok"}
+
 
 @app.get("/api/config")
-async def get_config():
+async def get_config(request: Request):
     # If KEY_SOURCE is 'server', the frontend will NOT prompt for an API key.
     # If it's 'byok' (or anything else), the frontend will require it.
-    key_source = os.getenv("KEY_SOURCE", "byok").lower()
     return {
-        "requires_api_key": key_source != "server",
-        "requires_access_code": bool(os.getenv("ACCESS_CODE"))
+        "requires_api_key": not SERVER_KEY_MODE,
+        "requires_access_code": bool(os.getenv("ACCESS_CODE")),
+        "remaining_calls": quota.remaining(get_client_ip(request)),
+        "limit": quota.limit,
+        "window": quota.window_label,
     }
 
 
 async def _extract_internal(resume_file: UploadFile, api_key: str):
-    content = await resume_file.read()
-    
     max_upload_mb = int(os.getenv("MAX_UPLOAD_MB", 5))
-    if len(content) > max_upload_mb * 1024 * 1024:
-        raise ValueError(f"File exceeds maximum upload size of {max_upload_mb}MB.")
+    max_bytes = max_upload_mb * 1024 * 1024
+    too_big = f"File exceeds maximum upload size of {max_upload_mb}MB."
+
+    # Reject before reading the whole upload into memory when the size is known.
+    if resume_file.size is not None and resume_file.size > max_bytes:
+        raise ValueError(too_big)
+    content = await resume_file.read()
+    if len(content) > max_bytes:
+        raise ValueError(too_big)
 
     filename = resume_file.filename or ""
     original_resume_text = parse_resume_file(filename, content)
-        
+
     extraction_user_prompt = EXTRACTION_USER_PROMPT_TEMPLATE.format(resume_text=original_resume_text)
-    
+
     extracted_resume_dict = await call_llm(
         api_key=api_key,
         system_prompt=EXTRACTION_SYSTEM_PROMPT,
         user_prompt=extraction_user_prompt,
-        response_schema=ResumeContent
+        response_schema=ResumeData
     )
     return extracted_resume_dict, original_resume_text
 
+
 async def _suggest_internal(extracted_resume_dict: dict, jd_text: str, api_key: str, original_resume_text: str = None):
-    extracted_json_str = json.dumps(extracted_resume_dict, indent=2)
+    extracted_resume_dict = _resume_for_prompt(extracted_resume_dict)
     suggestions_user_prompt = SUGGESTIONS_USER_PROMPT_TEMPLATE.format(
-        resume_json=extracted_json_str,
+        resume_json=json.dumps(extracted_resume_dict, indent=2),
         jd_text=jd_text
     )
-    
+
     suggestions_result_dict = await call_llm(
         api_key=api_key,
         system_prompt=SUGGESTIONS_SYSTEM_PROMPT,
         user_prompt=suggestions_user_prompt,
         response_schema=SuggestionsResponse,
-        model="gemini-3.5-flash"
+        model=MODEL_SMART
     )
-    
+
     if os.getenv("ENABLE_GROUNDING_CHECK", "true").lower() == "true":
         suggestions_result_dict = await validate_grounding(
             suggestions=suggestions_result_dict,
             source_resume=extracted_resume_dict,
             api_key=api_key
         )
-            
+
     keyword_suggestions = suggestions_result_dict.get("keyword_suggestions", [])
     pseudo_jd_keywords = [{"keyword": kw["keyword"]} for kw in keyword_suggestions]
-    
-    text_for_keywords = original_resume_text if original_resume_text else extracted_json_str
+
+    text_for_keywords = original_resume_text or flatten_resume_text(extracted_resume_dict)
     missing_keywords = compute_missing_keywords(pseudo_jd_keywords, text_for_keywords)
-    
+
     for kw in keyword_suggestions:
         kw["present"] = kw["keyword"] not in missing_keywords
 
@@ -156,131 +229,117 @@ async def _suggest_internal(extracted_resume_dict: dict, jd_text: str, api_key: 
         "structure_suggestions": suggestions_result_dict.get("structure_suggestions", [])
     }
 
-def check_auth(x_access_code: str, x_gemini_api_key: str, request: Request = None):
-    access_code = os.getenv("ACCESS_CODE")
-    if access_code and x_access_code != access_code:
-        raise HTTPException(status_code=401, detail="Invalid or missing access code.")
-
-    api_key = os.getenv("GEMINI_API_KEY") or x_gemini_api_key
-    if not api_key:
-        raise HTTPException(status_code=400, detail="Missing Gemini API key. Please provide it in the UI or configure the server.")
-    
-    if request:
-        record_analysis(get_client_ip(request))
-        
-    return api_key
 
 @app.post("/api/extract", response_model=ResumeContent, responses={400: {"model": ErrorResponse}, 429: {"model": ErrorResponse}})
-@limiter.limit(os.getenv("RATE_LIMIT", "10/hour"))
+@limiter.limit(RATE_LIMIT)
 async def extract_resume(
     request: Request,
-    x_gemini_api_key: str = Header(None, description="User's Gemini API key (optional if set on server)"),
+    x_gemini_api_key: str = Header(None, description="User's Gemini API key (BYOK mode only)"),
     x_access_code: str = Header(None, description="Demo access code (optional)"),
     resume_file: UploadFile = File(...)
 ):
     try:
-        api_key = check_auth(x_access_code, x_gemini_api_key, request)
+        api_key = authorize(x_access_code, x_gemini_api_key)
     except HTTPException as e:
-        return JSONResponse(status_code=e.status_code, content={"error": e.detail})
+        return _error(e.status_code, e.detail)
 
     try:
         extracted_resume_dict, _ = await _extract_internal(resume_file, api_key)
-        extracted_data = extracted_resume_dict
-        extracted_data["remaining_calls"] = get_remaining_analyses(get_client_ip(request))
-        extracted_data["limit"] = MAX_ANALYSES_PER_HOUR
-        return ResumeContent(**extracted_data)
     except ValueError as e:
-        return JSONResponse(status_code=400, content={"error": str(e)})
+        return _error(400, str(e))
     except Exception as e:
-        error_msg = str(e)
-        status_code = 429 if "rate limit hit" in error_msg.lower() else 400
-        return JSONResponse(status_code=status_code, content={"error": error_msg})
+        return _llm_error_response(e)
+
+    client_ip = get_client_ip(request)
+    extracted_resume_dict["remaining_calls"] = quota.remaining(client_ip)
+    extracted_resume_dict["limit"] = quota.limit
+    return ResumeContent(**extracted_resume_dict)
+
 
 @app.post("/api/suggest", response_model=SuggestResponse, responses={400: {"model": ErrorResponse}, 429: {"model": ErrorResponse}})
-@limiter.limit(os.getenv("RATE_LIMIT", "10/hour"))
 async def suggest_resume(
     request: Request,
     req: SuggestRequest,
-    x_gemini_api_key: str = Header(None, description="User's Gemini API key (optional if set on server)"),
+    x_gemini_api_key: str = Header(None, description="User's Gemini API key (BYOK mode only)"),
     x_access_code: str = Header(None, description="Demo access code (optional)"),
 ):
+    client_ip = get_client_ip(request)
     try:
-        api_key = check_auth(x_access_code, x_gemini_api_key, request)
+        api_key = authorize(x_access_code, x_gemini_api_key)
+        quota.check(client_ip)
     except HTTPException as e:
-        return JSONResponse(status_code=e.status_code, content={"error": e.detail})
+        return _error(e.status_code, e.detail, request)
 
     try:
-        result = await _suggest_internal(req.resume.model_dump(), req.jd_text, api_key)
-        client_ip = get_client_ip(request)
-        return SuggestResponse(
-            match_score=result.get("match_score", 0),
-            summary_suggestion=result.get("summary_suggestion"),
-            keyword_suggestions=result.get("keyword_suggestions", []),
-            bullet_suggestions=result.get("bullet_suggestions", []),
-            structure_suggestions=result.get("structure_suggestions", []),
-            remaining_calls=get_remaining_analyses(client_ip),
-            limit=MAX_ANALYSES_PER_HOUR
-        )
+        result = await _suggest_internal(_resume_for_prompt(req.resume), req.jd_text, api_key)
     except Exception as e:
-        error_msg = str(e)
-        status_code = 429 if "rate limit hit" in error_msg.lower() else 400
-        return JSONResponse(status_code=status_code, content={"error": error_msg})
+        return _llm_error_response(e)
+
+    quota.record(client_ip)
+    return SuggestResponse(
+        **result,
+        remaining_calls=quota.remaining(client_ip),
+        limit=quota.limit
+    )
+
 
 @app.post("/api/optimize", response_model=OptimizeResponse, responses={400: {"model": ErrorResponse}, 429: {"model": ErrorResponse}})
-@limiter.limit(os.getenv("RATE_LIMIT", "10/hour"))
 async def optimize_resume(
     request: Request,
-    x_gemini_api_key: str = Header(None, description="User's Gemini API key (optional if set on server)"),
+    x_gemini_api_key: str = Header(None, description="User's Gemini API key (BYOK mode only)"),
     x_access_code: str = Header(None, description="Demo access code (optional)"),
     resume_file: UploadFile = File(...),
     jd_text: str = Form(...)
 ):
+    client_ip = get_client_ip(request)
     try:
-        api_key = check_auth(x_access_code, x_gemini_api_key, request)
+        api_key = authorize(x_access_code, x_gemini_api_key)
+        quota.check(client_ip)
     except HTTPException as e:
-        return JSONResponse(status_code=e.status_code, content={"error": e.detail})
+        return _error(e.status_code, e.detail, request)
+
+    if not jd_text.strip():
+        return _error(422, "Job description is required.")
+    if len(jd_text) > MAX_JD_CHARS:
+        return _error(422, f"Job description is too long (max {MAX_JD_CHARS:,} characters).")
 
     try:
         extracted_resume_dict, original_resume_text = await _extract_internal(resume_file, api_key)
     except ValueError as e:
-        return JSONResponse(status_code=400, content={"error": str(e)})
+        return _error(400, str(e))
     except Exception as e:
-        error_msg = str(e)
-        status_code = 429 if "rate limit hit" in error_msg.lower() else 400
-        return JSONResponse(status_code=status_code, content={"error": error_msg})
-        
+        return _llm_error_response(e)
+
     try:
         suggest_result = await _suggest_internal(extracted_resume_dict, jd_text, api_key, original_resume_text)
     except Exception as e:
-        error_msg = str(e)
-        status_code = 429 if "rate limit hit" in error_msg.lower() else 400
-        return JSONResponse(status_code=status_code, content={"error": error_msg})
-        
+        return _llm_error_response(e)
+
+    quota.record(client_ip)
     return OptimizeResponse(
         extracted_resume=extracted_resume_dict,
-        remaining_calls=get_remaining_analyses(get_client_ip(request)),
-        limit=MAX_ANALYSES_PER_HOUR,
+        remaining_calls=quota.remaining(client_ip),
+        limit=quota.limit,
         **suggest_result
     )
 
+
 @app.post("/api/cover-letter", response_model=CoverLetterResponse, responses={400: {"model": ErrorResponse}, 429: {"model": ErrorResponse}})
-@limiter.limit(os.getenv("RATE_LIMIT", "10/hour"))
+@limiter.limit(RATE_LIMIT)
 async def generate_cover_letter(
     request: Request,
     req: CoverLetterRequest,
     x_gemini_api_key: str = Header(None),
     x_access_code: str = Header(None),
 ):
-    access_code = os.getenv("ACCESS_CODE")
-    if access_code and x_access_code != access_code:
-        return JSONResponse(status_code=401, content={"error": "Invalid or missing access code."})
+    try:
+        api_key = authorize(x_access_code, x_gemini_api_key)
+    except HTTPException as e:
+        return _error(e.status_code, e.detail)
 
-    api_key = os.getenv("GEMINI_API_KEY") or x_gemini_api_key
-    if not api_key:
-        return JSONResponse(status_code=400, content={"error": "Missing Gemini API key."})
     try:
         prompt = COVER_LETTER_USER_PROMPT_TEMPLATE.format(
-            resume_json=json.dumps(req.resume.model_dump(), indent=2),
+            resume_json=json.dumps(_resume_for_prompt(req.resume), indent=2),
             jd_text=req.jd_text,
         )
         # Upgrading from lite to flash for better prose and strict adherence to no-fabrication rules,
@@ -290,25 +349,23 @@ async def generate_cover_letter(
             system_prompt=COVER_LETTER_SYSTEM_PROMPT,
             user_prompt=prompt,
             response_schema=CoverLetterResponse,
-            model="gemini-3.5-flash"
+            model=MODEL_SMART
         )
     except Exception as e:
-        error_msg = str(e)
-        status_code = 429 if "rate limit hit" in error_msg.lower() else 400
-        return JSONResponse(status_code=status_code, content={"error": error_msg})
+        return _llm_error_response(e)
     return CoverLetterResponse(**result)
+
 
 @app.post("/api/build-resume", responses={400: {"model": ErrorResponse}})
 async def build_resume(
-    request: Request,
     req: BuildResumeRequest,
     x_access_code: str = Header(None)
 ):
+    # No LLM involved, so only the access code matters here.
     try:
-        check_auth(x_access_code, None)
+        require_access_code(x_access_code)
     except HTTPException as e:
-        if e.status_code != 400:
-            return JSONResponse(status_code=e.status_code, content={"error": e.detail})
+        return _error(e.status_code, e.detail)
 
     try:
         docx_buffer = generate_resume_docx(
@@ -321,5 +378,6 @@ async def build_resume(
             media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             headers={"Content-Disposition": "attachment; filename=Optimized_Resume.docx"}
         )
-    except Exception as e:
-        return JSONResponse(status_code=400, content={"error": str(e)})
+    except Exception:
+        logger.exception("Failed to build resume docx")
+        return _error(400, "Couldn't build the resume file — please try again.")
